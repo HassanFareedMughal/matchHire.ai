@@ -1,21 +1,39 @@
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 
-// Try to authenticate from Authorization header but do not reject if missing/invalid.
-// Use the same JWT secret fallback as authController to allow local/dev tokens.
+// Allow public requests, but never treat an invalid supplied token as anonymous.
 const optionalAuth = async (req, res, next) => {
   const authHeader = req.headers.authorization || req.headers.Authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) return next();
-  const token = authHeader.split(' ')[1];
-  const jwtSecret = process.env.JWT_SECRET || (process.env.NODE_ENV === 'production' ? null : 'dev_jwt_secret');
-  if (!jwtSecret) return next();
-  try {
-    const decoded = jwt.verify(token, jwtSecret);
-    const user = await User.findById(decoded.id).select('-password');
-    if (user) req.user = user;
-  } catch (err) {
-    // ignore errors — this is optional auth
+  if (!authHeader) return next();
+  if (!authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ success: false, message: 'Missing or invalid Authorization header.' });
   }
+  const token = authHeader.split(' ')[1];
+  const jwtSecret = process.env.JWT_SECRET;
+  if (typeof jwtSecret !== 'string' || !jwtSecret.trim()) {
+    console.error('JWT_SECRET is not configured.');
+    return res.status(500).json({ success: false, message: 'Server misconfiguration.' });
+  }
+  let decoded;
+  try {
+    decoded = jwt.verify(token, jwtSecret);
+  } catch {
+    return res.status(401).json({ success: false, message: 'Invalid or expired token.' });
+  }
+
+  if (!decoded?.id) {
+    return res.status(401).json({ success: false, message: 'Invalid or expired token.' });
+  }
+
+  let user;
+  try {
+    user = await User.findById(decoded.id).select('-password');
+  } catch {
+    console.error('Authentication user lookup failed.');
+    return res.status(500).json({ success: false, message: 'Authentication could not be verified.' });
+  }
+  if (!user) return res.status(401).json({ success: false, message: 'User not found.' });
+  req.user = user;
   return next();
 };
 

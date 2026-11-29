@@ -10,10 +10,6 @@ const Redis = require("ioredis");
  * Example: rediss://:your_password@your-upstash-host.upstash.io:6380
  */
 const redisClient = new Redis(process.env.REDIS_URL, {
-    // Required for Upstash TLS connections
-    tls: {
-        rejectUnauthorized: false,
-    },
     // Retry strategy: wait 1 second between retries, give up after 3 attempts
     maxRetriesPerRequest: 3,
     retryStrategy(times) {

@@ -2,6 +2,16 @@ const User = require('../models/User');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 
+const getJwtSecret = () => {
+  const secret = process.env.JWT_SECRET;
+  return typeof secret === 'string' && secret.trim() ? secret : null;
+};
+
+const jwtConfigurationError = (res) => {
+  console.error('JWT_SECRET is not configured.');
+  return res.status(500).json({ success: false, message: 'Server misconfiguration.' });
+};
+
 const register = async (req, res) => {
   const { name, email, password } = req.body || {};
   const errors = {};
@@ -21,6 +31,9 @@ const register = async (req, res) => {
     return res.status(400).json({ success: false, message: 'Validation failed.', errors });
   }
 
+  const jwtSecret = getJwtSecret();
+  if (!jwtSecret) return jwtConfigurationError(res);
+
   try {
     const existing = await User.findOne({ email: email.toLowerCase().trim() });
     if (existing) return res.status(409).json({ success: false, message: 'Email already registered.' });
@@ -30,11 +43,6 @@ const register = async (req, res) => {
 
     const user = await User.create({ name: name.trim(), email: email.toLowerCase().trim(), password: hash });
 
-    const jwtSecret = process.env.JWT_SECRET || (process.env.NODE_ENV === 'production' ? null : 'dev_jwt_secret');
-    if (!jwtSecret) {
-      console.error('JWT_SECRET is not set.');
-      return res.status(500).json({ success: false, message: 'Server misconfiguration.' });
-    }
     const token = jwt.sign({ id: user._id, email: user.email }, jwtSecret, { expiresIn: process.env.JWT_EXPIRES || '7d' });
 
     return res.status(201).json({ success: true, user: { id: user._id, name: user.name, email: user.email }, token });
@@ -50,6 +58,9 @@ const login = async (req, res) => {
   if (!email || !password) return res.status(400).json({ success: false, message: 'Email and password are required.' });
   if (!emailRegex.test(email)) return res.status(400).json({ success: false, message: 'Please provide a valid email address.' });
 
+  const jwtSecret = getJwtSecret();
+  if (!jwtSecret) return jwtConfigurationError(res);
+
   try {
     const user = await User.findOne({ email: email.toLowerCase().trim() });
     if (!user || !user.password) return res.status(401).json({ success: false, message: 'Invalid credentials.' });
@@ -57,12 +68,7 @@ const login = async (req, res) => {
     const match = await bcrypt.compare(password, user.password);
     if (!match) return res.status(401).json({ success: false, message: 'Invalid credentials.' });
 
-    const jwtSecret2 = process.env.JWT_SECRET || (process.env.NODE_ENV === 'production' ? null : 'dev_jwt_secret');
-    if (!jwtSecret2) {
-      console.error('JWT_SECRET is not set.');
-      return res.status(500).json({ success: false, message: 'Server misconfiguration.' });
-    }
-    const token = jwt.sign({ id: user._id, email: user.email }, jwtSecret2, { expiresIn: process.env.JWT_EXPIRES || '7d' });
+    const token = jwt.sign({ id: user._id, email: user.email }, jwtSecret, { expiresIn: process.env.JWT_EXPIRES || '7d' });
 
     return res.status(200).json({ success: true, user: { id: user._id, name: user.name, email: user.email }, token });
   } catch (err) {
@@ -83,6 +89,9 @@ const googleAuth = async (req, res) => {
     console.error('GOOGLE_CLIENT_ID not set in server environment');
     return res.status(500).json({ success: false, message: 'Server misconfiguration.' });
   }
+
+  const jwtSecret = getJwtSecret();
+  if (!jwtSecret) return jwtConfigurationError(res);
 
   try {
     const client = new OAuth2Client(googleClientId);
@@ -119,9 +128,6 @@ const googleAuth = async (req, res) => {
         avatar: payload.picture || undefined,
       });
     }
-
-    const jwtSecret = process.env.JWT_SECRET || (process.env.NODE_ENV === 'production' ? null : 'dev_jwt_secret');
-    if (!jwtSecret) return res.status(500).json({ success: false, message: 'Server misconfiguration.' });
 
     const token = jwt.sign({ id: user._id, email: user.email }, jwtSecret, { expiresIn: process.env.JWT_EXPIRES || '7d' });
     return res.status(200).json({ success: true, user: { id: user._id, name: user.name, email: user.email, avatar: user.avatar }, token });

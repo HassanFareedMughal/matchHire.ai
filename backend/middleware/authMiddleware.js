@@ -1,7 +1,7 @@
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 
-// Enforce JWT authentication. Use same dev fallback secret used by authController.
+// Enforce JWT authentication.
 const authMiddleware = async (req, res, next) => {
   const authHeader = req.headers.authorization || req.headers.Authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -9,18 +9,33 @@ const authMiddleware = async (req, res, next) => {
   }
 
   const token = authHeader.split(' ')[1];
-  const jwtSecret = process.env.JWT_SECRET || (process.env.NODE_ENV === 'production' ? null : 'dev_jwt_secret');
-  if (!jwtSecret) return res.status(500).json({ success: false, message: 'Server misconfiguration.' });
+  const jwtSecret = process.env.JWT_SECRET;
+  if (typeof jwtSecret !== 'string' || !jwtSecret.trim()) {
+    console.error('JWT_SECRET is not configured.');
+    return res.status(500).json({ success: false, message: 'Server misconfiguration.' });
+  }
 
+  let decoded;
   try {
-    const decoded = jwt.verify(token, jwtSecret);
-    const user = await User.findById(decoded.id).select('-password');
-    if (!user) return res.status(401).json({ success: false, message: 'User not found.' });
-    req.user = user;
-    next();
-  } catch (err) {
+    decoded = jwt.verify(token, jwtSecret);
+  } catch {
     return res.status(401).json({ success: false, message: 'Invalid or expired token.' });
   }
+
+  if (!decoded?.id) {
+    return res.status(401).json({ success: false, message: 'Invalid or expired token.' });
+  }
+
+  let user;
+  try {
+    user = await User.findById(decoded.id).select('-password');
+  } catch {
+    console.error('Authentication user lookup failed.');
+    return res.status(500).json({ success: false, message: 'Authentication could not be verified.' });
+  }
+  if (!user) return res.status(401).json({ success: false, message: 'User not found.' });
+  req.user = user;
+  return next();
 };
 
 module.exports = authMiddleware;

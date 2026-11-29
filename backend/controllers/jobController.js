@@ -64,35 +64,139 @@ const searchJobs = async (req, res) => {
 // 3. Merge AI scores back with full job data
 // 4. Return top matches sorted by score
 // ---------------------------------------------------------------------------
-const smartMatch = async (req, res) => {
+const PYTHON_PROGRESS_PREFIX = "MATCH_PROGRESS:";
+const PYTHON_PROGRESS_STAGES = new Set(["semantic_matching", "skill_scoring"]);
+
+const emitPythonProgress = (line, onProgress) => {
+    if (!line.startsWith(PYTHON_PROGRESS_PREFIX)) return;
+
+    let event;
+    try {
+        event = JSON.parse(line.slice(PYTHON_PROGRESS_PREFIX.length));
+    } catch (_) {
+        return;
+    }
+
+    if (
+        event &&
+        PYTHON_PROGRESS_STAGES.has(event.stage) &&
+        (event.status === "started" || event.status === "completed")
+    ) {
+        onProgress(event);
+    }
+};
+
+const runPythonMatcher = (pythonExecutable, scriptPath, payload, onProgress, signal) =>
+    new Promise((resolve, reject) => {
+        const python = spawn(pythonExecutable, [scriptPath]);
+        let outputData = "";
+        let errorData = "";
+        let stderrBuffer = "";
+        let settled = false;
+
+        const cleanup = () => {
+            signal?.removeEventListener("abort", onAbort);
+        };
+        const fail = (error) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            if (python.exitCode === null && !python.killed) python.kill();
+            reject(error);
+        };
+        const onAbort = () => {
+            const error = new Error("Matching request was cancelled.");
+            error.name = "AbortError";
+            fail(error);
+        };
+        const consumeStderrLine = (line) => {
+            emitPythonProgress(line.endsWith("\r") ? line.slice(0, -1) : line, onProgress);
+        };
+
+        python.stdout.on("data", (chunk) => { outputData += chunk.toString(); });
+        python.stderr.on("data", (chunk) => {
+            const text = chunk.toString();
+            errorData += text;
+            stderrBuffer += text;
+            let newlineIndex = stderrBuffer.indexOf("\n");
+            while (newlineIndex !== -1) {
+                consumeStderrLine(stderrBuffer.slice(0, newlineIndex));
+                stderrBuffer = stderrBuffer.slice(newlineIndex + 1);
+                newlineIndex = stderrBuffer.indexOf("\n");
+            }
+        });
+        python.stdin.on("error", fail);
+        python.on("error", fail);
+        python.on("close", (exitCode) => {
+            if (stderrBuffer) consumeStderrLine(stderrBuffer);
+            if (settled) return;
+            settled = true;
+            cleanup();
+
+            if (exitCode !== 0) {
+                console.error("Python error:\n", errorData, "\nOutput:\n", outputData);
+                reject(new Error("Python script exited with an error. Output: " + outputData));
+                return;
+            }
+
+            try {
+                resolve(JSON.parse(outputData));
+            } catch (_) {
+                reject(new Error("Could not parse Python output."));
+            }
+        });
+
+        if (signal?.aborted) {
+            onAbort();
+            return;
+        }
+        signal?.addEventListener("abort", onAbort, { once: true });
+
+        try {
+            python.stdin.write(JSON.stringify(payload));
+            python.stdin.end();
+        } catch (error) {
+            fail(error);
+        }
+    });
+
+const executeSmartMatch = async (req, { onProgress = () => {}, signal } = {}) => {
     const { resume, keyword = "developer", location = "remote" } = req.body;
 
     if (!resume || resume.trim() === "") {
-        return res.status(400).json({
-            success: false,
-            message: "Please provide a 'resume' in the request body.",
-        });
+        return {
+            status: 400,
+            body: { success: false, message: "Please provide a 'resume' in the request body." },
+        };
     }
+    onProgress({ stage: "resume_received", status: "completed" });
 
     // ------------------------------------------------------------------
     // Step 1 — Get jobs from cache (Redis → MongoDB → JSearch API)
     // ------------------------------------------------------------------
     let jobs;
+    onProgress({ stage: "retrieving_opportunities", status: "started" });
     try {
         jobs = await getJobsCached(keyword, location);
     } catch (error) {
         console.error("Job fetch error:", error.message);
-        return res.status(500).json({
-            success: false,
-            message: "Failed to fetch jobs. Please try again later.",
-        });
+        return {
+            status: 500,
+            body: { success: false, message: "Failed to fetch jobs. Please try again later." },
+        };
     }
+    if (signal?.aborted) {
+        const error = new Error("Matching request was cancelled.");
+        error.name = "AbortError";
+        throw error;
+    }
+    onProgress({ stage: "retrieving_opportunities", status: "completed" });
 
     if (!jobs || jobs.length === 0) {
-        return res.status(404).json({
-            success: false,
-            message: "No jobs found for the given keyword and location.",
-        });
+        return {
+            status: 404,
+            body: { success: false, message: "No jobs found for the given keyword and location." },
+        };
     }
 
     // ------------------------------------------------------------------
@@ -129,36 +233,28 @@ const smartMatch = async (req, res) => {
             ? venvPythonExecutable
             : (process.env.PYTHON_PATH || (process.platform === "win32" ? "py" : "python3"));
 
-    const pythonResult = await new Promise((resolve, reject) => {
-        const python = spawn(pythonExecutable, [scriptPath]);
-
-        let outputData = "";
-        let errorData = "";
-
-        python.stdin.write(JSON.stringify({ resume, jobs: jobsForPython }));
-        python.stdin.end();
-
-        python.stdout.on("data", (chunk) => { outputData += chunk.toString(); });
-        python.stderr.on("data", (chunk) => { errorData += chunk.toString(); });
-
-        python.on("close", (exitCode) => {
-            if (exitCode !== 0) {
-                console.error("Python error:\n", errorData, "\nOutput:\n", outputData);
-                return reject(new Error("Python script exited with an error. Output: " + outputData));
-            }
-            try {
-                resolve(JSON.parse(outputData));
-            } catch (_) {
-                reject(new Error("Could not parse Python output."));
-            }
-        });
-    }).catch((err) => ({ error: err.message }));
+    let pythonResult;
+    try {
+        pythonResult = await runPythonMatcher(
+            pythonExecutable,
+            scriptPath,
+            { resume, jobs: jobsForPython },
+            onProgress,
+            signal,
+        );
+    } catch (error) {
+        if (error.name === "AbortError") throw error;
+        return {
+            status: 500,
+            body: { success: false, message: error.message },
+        };
+    }
 
     if (pythonResult.error) {
-        return res.status(500).json({
-            success: false,
-            message: pythonResult.error,
-        });
+        return {
+            status: 500,
+            body: { success: false, message: pythonResult.error },
+        };
     }
 
     // ------------------------------------------------------------------
@@ -173,6 +269,11 @@ const smartMatch = async (req, res) => {
         const original = jobMap[match._idx] ?? {};
         const semanticSimilarity = match.semantic_similarity ?? null;
         const semanticError = match.semantic_error ?? null;
+        const improvedScoreSource =
+            match.improved_score_source ??
+            (match.improved_score != null && semanticSimilarity == null
+                ? "tfidf_fallback"
+                : null);
 
         return {
             jobId: original.jobId || original.applyLink || `${original.title}|${original.company}|${original.location}`,
@@ -185,6 +286,7 @@ const smartMatch = async (req, res) => {
             score: match.score,
             semantic_similarity: semanticSimilarity,
             semantic_error: semanticError,
+            improved_score_source: improvedScoreSource,
             score_breakdown: {
                 ...(match.score_breakdown || {}),
                 semantic_similarity: semanticSimilarity,
@@ -197,14 +299,68 @@ const smartMatch = async (req, res) => {
         };
     });
 
-    mergedResults.sort((a, b) => b.score - a.score);
-
-    res.status(200).json({
-        success: true,
-        count: mergedResults.length,
-        matches: mergedResults,
-        user: req.user ? { id: req.user._id, email: req.user.email } : null,
-    });
+    return {
+        status: 200,
+        body: {
+            success: true,
+            count: mergedResults.length,
+            matches: mergedResults,
+            user: req.user ? { id: req.user._id, email: req.user.email } : null,
+        },
+    };
 };
 
-module.exports = { searchJobs, smartMatch, statusJobs };
+const smartMatch = async (req, res) => {
+    const result = await executeSmartMatch(req);
+    return res.status(result.status).json(result.body);
+};
+
+const writeSseEvent = (res, eventName, data) => {
+    if (res.destroyed || res.writableEnded) return;
+    res.write(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
+};
+
+const smartMatchStream = async (req, res) => {
+    const abortController = new AbortController();
+    let clientDisconnected = false;
+    const onClose = () => {
+        if (!res.writableEnded) {
+            clientDisconnected = true;
+            abortController.abort();
+        }
+    };
+
+    res.once("close", onClose);
+    res.status(200);
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders();
+
+    try {
+        const result = await executeSmartMatch(req, {
+            signal: abortController.signal,
+            onProgress: (event) => writeSseEvent(res, "progress", event),
+        });
+        if (clientDisconnected) return;
+
+        if (result.status === 200) {
+            writeSseEvent(res, "result", result.body);
+        } else {
+            writeSseEvent(res, "error", result.body);
+        }
+    } catch (error) {
+        if (!clientDisconnected) {
+            console.error("smartMatchStream error:", error.message);
+            writeSseEvent(res, "error", {
+                message: error.message || "Matching failed. Please try again later.",
+            });
+        }
+    } finally {
+        res.removeListener("close", onClose);
+        if (!clientDisconnected && !res.writableEnded) res.end();
+    }
+};
+
+module.exports = { searchJobs, smartMatch, smartMatchStream, statusJobs };

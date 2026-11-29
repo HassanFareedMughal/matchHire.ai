@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import axios from "axios";
 import {
   Activity,
@@ -31,7 +31,18 @@ import {
 } from "lucide-react";
 import "./App.css";
 
-const API = "http://localhost:5000/api";
+const API = (
+  import.meta.env.VITE_API_BASE_URL || "http://localhost:5000/api"
+).replace(/\/+$/, "");
+const SESSION_AUTH_MESSAGES = new Set([
+  "Missing or invalid Authorization header.",
+  "Invalid or expired token.",
+  "User not found.",
+]);
+const isSessionAuthError = (error) =>
+  SESSION_AUTH_MESSAGES.has(
+    error?.response?.data?.message || error?.message,
+  );
 const nav = [
   ["dashboard", "Overview", LayoutDashboard],
   ["find", "Find jobs", Search],
@@ -40,6 +51,163 @@ const nav = [
   ["documents", "Resume & cover letter", FileText],
   ["settings", "Profile & settings", Settings],
 ];
+const MATCHING_STAGE_DEFINITIONS = [
+  {
+    id: "resume_received",
+    title: "Resume received",
+    description: "Your resume text has been received and validated.",
+  },
+  {
+    id: "retrieving_opportunities",
+    title: "Retrieving opportunities",
+    description: "Checking cached, stored, and live job opportunities.",
+  },
+  {
+    id: "semantic_matching",
+    title: "Analyzing semantic relevance",
+    description: "Comparing the meaning of your resume and job descriptions.",
+  },
+  {
+    id: "skill_scoring",
+    title: "Extracting skills and calculating match scores",
+    description: "Evaluating skills and calculating the matching scores.",
+  },
+  {
+    id: "ranking_opportunities",
+    title: "Ranking opportunities",
+    description: "Ordering candidates by your selected score.",
+  },
+  {
+    id: "preparing_shortlist",
+    title: "Preparing your shortlist",
+    description: "Preparing ranked matches for display.",
+  },
+];
+
+const createMatchingStages = () =>
+  MATCHING_STAGE_DEFINITIONS.map((stage) => ({
+    ...stage,
+    status: "pending",
+    detail: "",
+  }));
+
+const sortMatchingResults = (matches, mode) =>
+  [...matches].sort((a, b) => {
+    const getScore = (job) => {
+      const value =
+        mode === "baseline"
+          ? (job.baseline_score ?? job.score)
+          : job.improved_score;
+      if (value == null || !Number.isFinite(Number(value))) return null;
+      return Number(value);
+    };
+    const scoreA = getScore(a);
+    const scoreB = getScore(b);
+    if (scoreA == null) return scoreB == null ? 0 : 1;
+    if (scoreB == null) return -1;
+    return scoreB - scoreA;
+  });
+
+async function readMatchingStream(response, onProgress) {
+  if (!response.ok) {
+    let responseBody;
+    try {
+      responseBody = await response.json();
+    } catch {
+      responseBody = null;
+    }
+    const requestError = new Error(
+      responseBody?.message || `Matching request failed (${response.status}).`,
+    );
+    requestError.status = response.status;
+    throw requestError;
+  }
+
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("The browser cannot read the matching stream.");
+
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let result = null;
+
+  const dispatchFrame = (frame) => {
+    let eventName = "message";
+    const data = [];
+    for (const line of frame.split(/\r\n|\r|\n/)) {
+      if (!line || line.startsWith(":")) continue;
+      const separator = line.indexOf(":");
+      const field = separator === -1 ? line : line.slice(0, separator);
+      let value = separator === -1 ? "" : line.slice(separator + 1);
+      if (value.startsWith(" ")) value = value.slice(1);
+      if (field === "event") eventName = value;
+      if (field === "data") data.push(value);
+    }
+    if (data.length === 0) return;
+
+    let payload;
+    try {
+      payload = JSON.parse(data.join("\n"));
+    } catch {
+      return;
+    }
+
+    if (eventName === "progress") onProgress(payload);
+    if (eventName === "result") result = payload;
+    if (eventName === "error") {
+      throw new Error(payload?.message || "Matching failed. Please try again.");
+    }
+  };
+
+  const parseFrames = (flush = false) => {
+    while (true) {
+      const delimiters = ["\r\n\r\n", "\n\n", "\r\r"];
+      let boundary = -1;
+      let delimiterLength = 0;
+      for (const delimiter of delimiters) {
+        const index = buffer.indexOf(delimiter);
+        if (index !== -1 && (boundary === -1 || index < boundary)) {
+          boundary = index;
+          delimiterLength = delimiter.length;
+        }
+      }
+      if (boundary === -1) break;
+      dispatchFrame(buffer.slice(0, boundary));
+      buffer = buffer.slice(boundary + delimiterLength);
+    }
+    if (flush && buffer.trim()) {
+      dispatchFrame(buffer);
+      buffer = "";
+    }
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (value) buffer += decoder.decode(value, { stream: !done });
+      if (done) {
+        buffer += decoder.decode();
+        parseFrames(true);
+        break;
+      }
+      parseFrames();
+    }
+  } catch (streamError) {
+    try {
+      await reader.cancel();
+    } catch {
+      // Preserve the parsing or transport error that ended the request.
+    }
+    throw streamError;
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (!result?.success || !Array.isArray(result.matches)) {
+    throw new Error("The matching stream ended before valid results arrived.");
+  }
+  return result;
+}
+
 function Button({ children, variant = "primary", icon: Icon, ...props }) {
   const isTourHost =
     children === "Find jobs" || children === "Find matching jobs";
@@ -241,14 +409,30 @@ function Breakdown({ job, open, toggle }) {
     </div>
   );
 }
-function JobCard({ job, open, toggle }) {
+function JobCard({ job, open, toggle, scoreMode = "hybrid" }) {
   const [saved, setSaved] = useState(false);
   const [busy, setBusy] = useState(false);
-  const baseline = Math.round(
-    Number(job.score ?? job.matchScore ?? job.baseline_score ?? 0) * 100,
-  );
-  const hybrid =
-    job.improved_score == null ? null : Math.round(Number(job.improved_score));
+  const baselineValue = job.baseline_score ?? job.score;
+  const baselineScore =
+    baselineValue == null || !Number.isFinite(Number(baselineValue))
+      ? null
+      : Math.round(Number(baselineValue) * 100);
+  const improvedScore =
+    job.improved_score == null || !Number.isFinite(Number(job.improved_score))
+      ? null
+      : Number(job.improved_score);
+  const semanticSimilarity =
+    job.semantic_similarity ?? job.score_breakdown?.semantic_similarity ?? null;
+  const improvedScoreSource =
+    job.improved_score_source ??
+    job.improved_score_components?.semantic_source ??
+    (improvedScore == null
+      ? null
+      : semanticSimilarity == null
+        ? "tfidf_fallback"
+        : "sentence_bert");
+  const isBaseline = scoreMode === "baseline";
+  const displayedScore = isBaseline ? baselineScore : improvedScore;
   useEffect(() => {
     if (!job.jobId) return;
     axios
@@ -312,12 +496,33 @@ function JobCard({ job, open, toggle }) {
       </div>
       <div className="score-row">
         <div className="score-primary">
-          <strong>{hybrid == null ? baseline : hybrid}%</strong>
-          <span>FYP-II hybrid match</span>
+          <strong>
+            {displayedScore == null ? "Unavailable" : `${displayedScore}%`}
+          </strong>
+          <span>
+            {isBaseline
+              ? "FYP-I baseline weighted score"
+              : improvedScore == null
+                ? "FYP-II hybrid score unavailable"
+                : improvedScoreSource === "tfidf_fallback"
+                  ? "FYP-II hybrid score (TF-IDF fallback)"
+                  : "FYP-II hybrid score"}
+          </span>
+          {!isBaseline && improvedScore == null && (
+            <span>The improved model could not produce a valid score.</span>
+          )}
+          {!isBaseline &&
+            improvedScore != null &&
+            improvedScoreSource === "tfidf_fallback" && (
+              <span>
+                Sentence-BERT did not produce a score; TF-IDF similarity and
+                skill recall were used instead.
+              </span>
+            )}
         </div>
-        {hybrid != null && (
+        {!isBaseline && baselineScore != null && (
           <div className="score-secondary">
-            Baseline <b>{baseline}%</b>
+            FYP-I baseline <b>{baselineScore}%</b>
           </div>
         )}
         <a
@@ -378,25 +583,98 @@ function Empty({ icon: Icon, title, text, setPage }) {
     </div>
   );
 }
-function Loading() {
+function Loading({
+  status,
+  stages,
+  elapsedSeconds,
+  message,
+  onCancel,
+}) {
+  const minutes = Math.floor(elapsedSeconds / 60)
+    .toString()
+    .padStart(2, "0");
+  const seconds = (elapsedSeconds % 60).toString().padStart(2, "0");
+  const heading = {
+    progress: "Finding the signal in your experience.",
+    success: "Your shortlist is ready.",
+    error: "We couldn't complete your matching request.",
+    cancelled: "Matching was cancelled.",
+  }[status];
+
   return (
-    <div className="loading-state">
-      <span className="loader">
-        <Sparkles size={21} />
-      </span>
-      <p className="eyebrow">Working on your shortlist</p>
-      <h2>Finding the signal in your experience.</h2>
-      <div className="loading-steps">
-        <span className="done">
-          <Check size={14} /> Resume received
-        </span>
-        <span className="active">
-          <Activity size={14} /> Matching skills and roles
-        </span>
-        <span>
-          <Search size={14} /> Ranking opportunities
-        </span>
+    <div
+      className={`loading-state matching-state matching-${status}`}
+      role={status === "error" ? "alert" : "status"}
+      aria-live="polite"
+    >
+      <div className="matching-state-header">
+        <div className="matching-state-heading">
+          <span className={`matching-mark ${status}`}>
+            {status === "progress" ? (
+              <Activity size={19} />
+            ) : status === "error" || status === "cancelled" ? (
+              <Info size={19} />
+            ) : (
+              <Check size={19} />
+            )}
+          </span>
+          <div>
+            <p className="eyebrow">
+              {status === "progress"
+                ? "Live matching progress"
+                : status === "success"
+                  ? "Matching complete"
+                  : status === "cancelled"
+                    ? "Request cancelled"
+                    : "Matching error"}
+            </p>
+            <h2>{heading}</h2>
+          </div>
+        </div>
+        <div className="matching-timer" aria-label={`Elapsed time ${minutes}:${seconds}`}>
+          <span>{status === "success" ? "Completed in" : "Elapsed time"}</span>
+          <strong>{minutes}:{seconds}</strong>
+        </div>
       </div>
+      {status === "error" || status === "cancelled" ? (
+        <p className="matching-message">{message}</p>
+      ) : (
+        <p className="matching-description">
+          {status === "success"
+            ? "Your ranked opportunities are ready to review."
+            : "Each stage updates as the matching work completes."}
+        </p>
+      )}
+      <div className="loading-steps">
+        {stages.map((stage) => (
+          <div
+            className={`loading-step ${stage.status}`}
+            key={stage.id}
+            aria-current={stage.status === "active" ? "step" : undefined}
+          >
+            <span className="loading-step-marker">
+              {stage.status === "complete" ? (
+                <Check size={14} />
+              ) : stage.status === "active" ? (
+                <Activity size={14} />
+              ) : stage.status === "error" || stage.status === "cancelled" ? (
+                <X size={14} />
+              ) : (
+                <span className="loading-step-dot" />
+              )}
+            </span>
+            <span className="loading-step-content">
+              <strong>{stage.title}</strong>
+              <small>{stage.detail || stage.description}</small>
+            </span>
+          </div>
+        ))}
+      </div>
+      {status === "progress" && (
+        <Button variant="secondary" onClick={onCancel}>
+          Cancel matching
+        </Button>
+      )}
     </div>
   );
 }
@@ -619,6 +897,56 @@ export default function App() {
   const [error, setError] = useState(null);
   const [open, setOpen] = useState({});
   const [sort, setSort] = useState("hybrid");
+  const [matchingStatus, setMatchingStatus] = useState(null);
+  const [matchingStages, setMatchingStages] = useState(createMatchingStages);
+  const [matchingElapsedSeconds, setMatchingElapsedSeconds] = useState(0);
+  const [matchingMessage, setMatchingMessage] = useState("");
+  const matchingRequestRef = useRef(false);
+  const matchingAbortRef = useRef(null);
+  const matchingTimerRef = useRef(null);
+  const matchingStartedAtRef = useRef(null);
+  const matchingTransitionRef = useRef(null);
+  const sessionExpiredHandledRef = useRef(false);
+
+  const handleSessionExpired = useCallback(() => {
+    if (sessionExpiredHandledRef.current) return;
+    sessionExpiredHandledRef.current = true;
+    localStorage.removeItem("mh_token");
+    localStorage.removeItem("mh_user");
+    delete axios.defaults.headers.common.Authorization;
+    setToken(null);
+    setUser(null);
+    setAuthMode("login");
+    setAuthError("Your session has expired. Please sign in again.");
+    matchingAbortRef.current?.abort();
+  }, []);
+
+  useEffect(() => {
+    const interceptor = axios.interceptors.response.use(
+      (response) => response,
+      (requestError) => {
+        if (isSessionAuthError(requestError)) {
+          handleSessionExpired();
+        }
+        return Promise.reject(requestError);
+      },
+    );
+    return () => axios.interceptors.response.eject(interceptor);
+  }, [handleSessionExpired]);
+
+  useEffect(
+    () => () => {
+      if (matchingTimerRef.current !== null) {
+        window.clearInterval(matchingTimerRef.current);
+      }
+      if (matchingTransitionRef.current !== null) {
+        window.clearTimeout(matchingTransitionRef.current);
+      }
+      matchingAbortRef.current?.abort();
+    },
+    [],
+  );
+
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
     localStorage.setItem("mh_theme", theme);
@@ -646,8 +974,10 @@ export default function App() {
             const result = await axios.post(`${API}/auth/google`, {
               credential: response.credential,
             });
+            sessionExpiredHandledRef.current = false;
             setToken(result.data.token);
             setUser(result.data.user);
+            axios.defaults.headers.common.Authorization = `Bearer ${result.data.token}`;
             localStorage.setItem("mh_token", result.data.token);
             localStorage.setItem("mh_user", JSON.stringify(result.data.user));
             setAuthMode(null);
@@ -680,8 +1010,10 @@ export default function App() {
     setAuthError(null);
     try {
       const response = await axios.post(`${API}/auth/${path}`, data);
+      sessionExpiredHandledRef.current = false;
       setToken(response.data.token);
       setUser(response.data.user);
+      axios.defaults.headers.common.Authorization = `Bearer ${response.data.token}`;
       localStorage.setItem("mh_token", response.data.token);
       localStorage.setItem("mh_user", JSON.stringify(response.data.user));
       setAuthMode(null);
@@ -692,6 +1024,9 @@ export default function App() {
     }
   };
   const logout = () => {
+    matchingAbortRef.current?.abort();
+    sessionExpiredHandledRef.current = false;
+    delete axios.defaults.headers.common.Authorization;
     setToken(null);
     setUser(null);
     localStorage.removeItem("mh_token");
@@ -721,7 +1056,75 @@ export default function App() {
       e.target.value = "";
     }
   };
+
+  const startMatchingTimer = () => {
+    const startedAt = performance.now();
+    matchingStartedAtRef.current = startedAt;
+    setMatchingElapsedSeconds(0);
+    matchingTimerRef.current = window.setInterval(() => {
+      setMatchingElapsedSeconds(
+        Math.floor((performance.now() - startedAt) / 1000),
+      );
+    }, 1000);
+  };
+
+  const stopMatchingTimer = () => {
+    if (matchingTimerRef.current !== null) {
+      window.clearInterval(matchingTimerRef.current);
+      matchingTimerRef.current = null;
+    }
+    if (matchingStartedAtRef.current !== null) {
+      setMatchingElapsedSeconds(
+        Math.floor((performance.now() - matchingStartedAtRef.current) / 1000),
+      );
+      matchingStartedAtRef.current = null;
+    }
+  };
+
+  const cancelMatching = () => {
+    matchingAbortRef.current?.abort();
+  };
+
+  const updateMatchingStage = (stageId, status, detail) => {
+    setMatchingStages((current) =>
+      current.map((stage) =>
+        stage.id === stageId
+          ? { ...stage, status, detail: detail ?? stage.detail }
+          : stage,
+      ),
+    );
+  };
+
+  const handleMatchingProgress = (event) => {
+    const stageIds = {
+      resume_received: "resume_received",
+      retrieving_opportunities: "retrieving_opportunities",
+      semantic_matching: "semantic_matching",
+      skill_scoring: "skill_scoring",
+    };
+    const stageId = stageIds[event?.stage];
+    if (!stageId || !["started", "completed"].includes(event.status)) return;
+
+    let detail = "";
+    if (event.stage === "semantic_matching" && event.status === "completed") {
+      const fallbackCount = Number(event.fallback_count) || 0;
+      if (fallbackCount > 0) {
+        detail = `TF-IDF fallback used for ${fallbackCount} ${
+          fallbackCount === 1 ? "opportunity" : "opportunities"
+        }.`;
+      } else {
+        detail = "Sentence-BERT semantic analysis completed.";
+      }
+    }
+    updateMatchingStage(
+      stageId,
+      event.status === "started" ? "active" : "complete",
+      detail,
+    );
+  };
+
   const find = async () => {
+    if (matchingRequestRef.current) return;
     if (!token) {
       setAuthMode("login");
       return;
@@ -730,32 +1133,97 @@ export default function App() {
       setError("Add a resume, role, and location to find relevant jobs.");
       return;
     }
+    matchingRequestRef.current = true;
+    const abortController = new AbortController();
+    matchingAbortRef.current = abortController;
+    let showingSuccessTransition = false;
+
     setLoading(true);
+    setMatchingStatus("progress");
+    setMatchingStages(createMatchingStages());
+    setMatchingMessage("");
+    startMatchingTimer();
     setError(null);
     setResults([]);
     setPage("find");
+
     try {
-      const response = await axios.post(`${API}/match`, form);
-      setResults(response.data.matches || response.data || []);
-    } catch (e) {
-      setError(
-        e.response?.data?.error ||
-          e.response?.data?.message ||
-          "Matching failed. Please try again.",
+      const response = await fetch(`${API}/match/stream`, {
+        method: "POST",
+        headers: {
+          Accept: "text/event-stream",
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(form),
+        signal: abortController.signal,
+      });
+      const result = await readMatchingStream(response, handleMatchingProgress);
+
+      setMatchingStages((current) =>
+        current.map((stage) =>
+          [
+            "resume_received",
+            "retrieving_opportunities",
+            "semantic_matching",
+            "skill_scoring",
+          ].includes(stage.id)
+            ? { ...stage, status: "complete" }
+            : stage,
+        ),
+      );
+      updateMatchingStage("ranking_opportunities", "active");
+      await new Promise((resolve) => window.requestAnimationFrame(resolve));
+      const rankedMatches = sortMatchingResults(result.matches, sort);
+      updateMatchingStage("ranking_opportunities", "complete");
+      updateMatchingStage("preparing_shortlist", "active");
+      setResults(rankedMatches);
+      await new Promise((resolve) => window.requestAnimationFrame(resolve));
+      updateMatchingStage("preparing_shortlist", "complete");
+
+      stopMatchingTimer();
+      matchingAbortRef.current = null;
+      setMatchingStatus("success");
+      showingSuccessTransition = true;
+      matchingTransitionRef.current = window.setTimeout(() => {
+        setLoading(false);
+        setMatchingStatus(null);
+        matchingRequestRef.current = false;
+        matchingTransitionRef.current = null;
+      }, 700);
+    } catch (matchError) {
+      stopMatchingTimer();
+      const sessionExpired =
+        isSessionAuthError(matchError) || matchError.status === 401;
+      if (sessionExpired) handleSessionExpired();
+      const cancelled =
+        !sessionExpired &&
+        (abortController.signal.aborted || matchError.name === "AbortError");
+      setMatchingMessage(
+        cancelled
+          ? "The matching request was cancelled."
+          : sessionExpired
+            ? "Your session expired. Please sign in again."
+            : matchError.message || "Matching failed. Please try again.",
+      );
+      setMatchingStatus(cancelled ? "cancelled" : "error");
+      setMatchingStages((current) =>
+        current.map((stage) =>
+          stage.status === "active"
+            ? { ...stage, status: cancelled ? "cancelled" : "error" }
+            : stage,
+        ),
       );
     } finally {
-      setLoading(false);
+      if (!showingSuccessTransition) {
+        stopMatchingTimer();
+        setLoading(false);
+        matchingRequestRef.current = false;
+        matchingAbortRef.current = null;
+      }
     }
   };
-  const sorted = useMemo(
-    () =>
-      [...results].sort(
-        (a, b) =>
-          Number(b[sort === "hybrid" ? "improved_score" : "score"] ?? 0) -
-          Number(a[sort === "hybrid" ? "improved_score" : "score"] ?? 0),
-      ),
-    [results, sort],
-  );
+  const sorted = useMemo(() => sortMatchingResults(results, sort), [results, sort]);
   const currentTitle = nav.find((item) => item[0] === page)?.[1] || "Overview";
   return (
     <div className="app-shell">
@@ -880,6 +1348,11 @@ export default function App() {
               fileName={fileName}
               uploading={uploading}
               loading={loading}
+              matchingStatus={matchingStatus}
+              matchingStages={matchingStages}
+              matchingElapsedSeconds={matchingElapsedSeconds}
+              matchingMessage={matchingMessage}
+              cancelMatching={cancelMatching}
               error={error}
               setError={setError}
               find={find}
@@ -1013,6 +1486,11 @@ function Find({
   fileName,
   uploading,
   loading,
+  matchingStatus,
+  matchingStages,
+  matchingElapsedSeconds,
+  matchingMessage,
+  cancelMatching,
   error,
   setError,
   find,
@@ -1110,8 +1588,14 @@ function Find({
           </Button>
         </section>
         <section className="results-panel">
-          {loading ? (
-            <Loading />
+          {loading || matchingStatus ? (
+            <Loading
+              status={matchingStatus}
+              stages={matchingStages}
+              elapsedSeconds={matchingElapsedSeconds}
+              message={matchingMessage}
+              onCancel={cancelMatching}
+            />
           ) : results.length ? (
             <>
               <div className="section-head results-head">
@@ -1133,6 +1617,7 @@ function Find({
                   <JobCard
                     key={i}
                     job={job}
+                    scoreMode={sort}
                     open={!!open[i]}
                     toggle={() => setOpen((v) => ({ ...v, [i]: !v[i] }))}
                   />

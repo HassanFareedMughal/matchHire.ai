@@ -81,6 +81,7 @@ Output JSON shape (read by Node.js):
 import sys
 import json
 import re
+from typing import Optional
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 from rapidfuzz import fuzz
@@ -215,6 +216,16 @@ STOPWORDS = {
 FUZZY_THRESHOLD = 85
 POSITION_CUTOFF = 0.30
 POSITION_MULTIPLIER = 1.5
+PROGRESS_PREFIX = "MATCH_PROGRESS:"
+
+
+def _emit_progress(stage: str, status: str, **details) -> None:
+    event = {"stage": stage, "status": status, **details}
+    print(
+        f"{PROGRESS_PREFIX}{json.dumps(event, separators=(',', ':'))}",
+        file=sys.stderr,
+        flush=True,
+    )
 
 # ---------------------------------------------------------------------------
 # Build the spaCy PhraseMatcher with our skill dictionary
@@ -562,9 +573,9 @@ def _compute_semantic_scores(resume: str, job_descriptions: list) -> dict:
         return semantic_by_idx
 
 
-def match_jobs(resume: str, job_descriptions: list, top_n: int = 5) -> list:
+def match_jobs(resume: str, job_descriptions: list, top_n: Optional[int] = None) -> list:
     """
-    Return top N jobs ranked by the hybrid score.
+    Return all jobs ranked by the baseline score, or the top N when requested.
 
     Weights:
         skill_recall    55%
@@ -578,7 +589,19 @@ def match_jobs(resume: str, job_descriptions: list, top_n: int = 5) -> list:
     if not job_descriptions:
         return []
 
+    _emit_progress("semantic_matching", "started")
     semantic_scores = _compute_semantic_scores(resume, job_descriptions)
+    semantic_fallback_count = sum(
+        1
+        for semantic_info in semantic_scores.values()
+        if semantic_info.get("semantic_similarity") is None
+    )
+    _emit_progress(
+        "semantic_matching",
+        "completed",
+        fallback_count=semantic_fallback_count,
+    )
+    _emit_progress("skill_scoring", "started")
     results = []
 
     for i, job in enumerate(job_descriptions):
@@ -617,7 +640,10 @@ def match_jobs(resume: str, job_descriptions: list, top_n: int = 5) -> list:
         #
         # semantic_used: prefer Sentence-BERT when available, else fall back
         # to the TF-IDF baseline for semantic signal.
-        semantic_used = semantic_info.get("semantic_similarity")
+        semantic_similarity = semantic_info.get("semantic_similarity")
+        semantic_fallback_used = semantic_similarity is None
+        semantic_source = "tfidf_fallback" if semantic_fallback_used else "sentence_bert"
+        semantic_used = semantic_similarity
         if semantic_used is None:
             semantic_used = tfidf_score
 
@@ -644,8 +670,9 @@ def match_jobs(resume: str, job_descriptions: list, top_n: int = 5) -> list:
             "title":       jd_title,
             "description": jd_text,
             "score":       round(final, 4),
-            "semantic_similarity": semantic_info.get("semantic_similarity"),
+            "semantic_similarity": semantic_similarity,
             "semantic_error": semantic_info.get("semantic_error"),
+            "improved_score_source": semantic_source,
             "score_breakdown": {
                 "skill_recall":      round(recall_score, 4),
                 "tfidf_semantic":    round(tfidf_score,  4),
@@ -654,7 +681,7 @@ def match_jobs(resume: str, job_descriptions: list, top_n: int = 5) -> list:
                 "matched_skills":    matched,
                 "missing_skills":    missing,
                 "extra_skills_list": extra_list,
-                "semantic_similarity": semantic_info.get("semantic_similarity"),
+                "semantic_similarity": semantic_similarity,
                 "semantic_error":     semantic_info.get("semantic_error"),
             },
             # Preserve the existing FYP-I composite `score` as the baseline.
@@ -664,6 +691,8 @@ def match_jobs(resume: str, job_descriptions: list, top_n: int = 5) -> list:
             "improved_score": improved_score_pct,
             "improved_score_components": {
                 "semantic_used": round(semantic_used, 4),
+                "semantic_source": semantic_source,
+                "semantic_fallback_used": semantic_fallback_used,
                 "skill_recall": round(skill_recall, 4),
                 "improved_raw": round(improved_raw, 4),
             },
@@ -671,8 +700,9 @@ def match_jobs(resume: str, job_descriptions: list, top_n: int = 5) -> list:
 
         results.append(result)
 
+    _emit_progress("skill_scoring", "completed")
     results.sort(key=lambda x: x["score"], reverse=True)
-    return results[:top_n]
+    return results if top_n is None else results[:top_n]
 
 
 # ---------------------------------------------------------------------------
@@ -693,7 +723,7 @@ if __name__ == "__main__":
         resume = data.get("resume", "")
         jobs   = data.get("jobs", [])
 
-        top_matches = match_jobs(resume, jobs, top_n=5)
+        top_matches = match_jobs(resume, jobs)
         # ensure_ascii=False as requested by the user requirements
         print(json.dumps(top_matches, ensure_ascii=False))
 
