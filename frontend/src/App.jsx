@@ -1036,8 +1036,11 @@ export default function App() {
   const upload = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (file.type !== "application/pdf") {
-      setError("Please upload a PDF resume.");
+    const hasPdfMimeType = file.type?.toLowerCase() === "application/pdf";
+    const hasPdfExtension = /\\.pdf$/i.test(file.name || "");
+    if (!hasPdfMimeType && !hasPdfExtension) {
+      setError("Please select a PDF resume.");
+      e.target.value = "";
       return;
     }
     setUploading(true);
