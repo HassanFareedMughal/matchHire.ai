@@ -41,7 +41,7 @@ const fetchFromJSearch = async (keyword, location) => {
                 "x-rapidapi-key": process.env.RAPIDAPI_KEY,
                 "x-rapidapi-host": "jsearch.p.rapidapi.com",
             },
-            timeout: 10000,
+            timeout: 20000,
         });
     } catch (err) {
         if (err.response) {
@@ -204,52 +204,23 @@ const getJobsCached = async (keyword, location) => {
         console.warn("Redis lock failed; continuing without lock:", e.message);
     }
 
-    const fetchPromise = fetchFromJSearch(keyword, location);
-    // Wait up to 2500ms for the external API to respond synchronously
-    const TIMEOUT_MS = 1000; // 1s synchronous wait for external API
-    const timeoutPromise = new Promise((resolve) => setTimeout(() => resolve(null), TIMEOUT_MS));
-
-    let apiJobs = await Promise.race([fetchPromise, timeoutPromise]);
-
-    // If apiJobs is null, the fetch timed out — kick off background refresh
-    if (apiJobs == null) {
-        console.log(`JSearch fetch timed out after ${TIMEOUT_MS}ms for ${cacheKey}; scheduling background refresh.`);
-
-        // Background refresh — do not await
-        (async () => {
-            try {
-                const fresh = await fetchFromJSearch(keyword, location);
-                if (fresh && fresh.length > 0) {
-                    await saveToMongo(fresh, keyword, location);
-                    await saveToRedis(cacheKey, fresh);
-                }
-            } catch (err) {
-                console.error("Background JSearch refresh failed:", err.message || err);
-            } finally {
-                try { await redisClient.del(LOCK_KEY); } catch (_) {}
-            }
-        })();
-
-        // Release lock (best-effort)
-        try { await redisClient.del(LOCK_KEY); } catch (_) {}
-
-        return [];
-    }
-
-    // Fetch completed within timeout — persist and return
-    if (apiJobs.length === 0) {
-        try { await redisClient.del(LOCK_KEY); } catch (_) {}
-        return []; // No results found anywhere
-    }
-
+    // Wait for JSearch to finish instead of returning an empty list after 1 second.
+    // The HTTP client timeout below is 20 seconds; successful results are cached
+    // in MongoDB and Redis before being returned to the matching engine.
     try {
+        const apiJobs = await fetchFromJSearch(keyword, location);
+
+        if (!apiJobs || apiJobs.length === 0) {
+            console.log(`JSearch returned no jobs for ${cacheKey}.`);
+            return [];
+        }
+
         await saveToMongo(apiJobs, keyword, location);
         await saveToRedis(cacheKey, apiJobs);
+        return apiJobs;
     } finally {
         try { await redisClient.del(LOCK_KEY); } catch (_) {}
     }
-
-    return apiJobs;
 };
 
 /**
