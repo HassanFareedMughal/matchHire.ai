@@ -1,7 +1,7 @@
 const { GoogleGenAI } = require('@google/genai');
 const User = require('../models/User');
 
-const generationTimeoutMs = 30000;
+const generationTimeoutMs = 90000;
 
 const generateCoverLetter = async (req, res) => {
   const { job } = req.body || {};
