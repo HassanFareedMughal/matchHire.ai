@@ -6,7 +6,12 @@ const storage = multer.memoryStorage();
 
 // File filter to accept only PDF
 const fileFilter = (req, file, cb) => {
-    if (file.mimetype === 'application/pdf') {
+    const hasPdfMimeType = file.mimetype?.toLowerCase() === 'application/pdf';
+    const hasPdfExtension = /\\.pdf$/i.test(file.originalname || '');
+
+    // Some mobile file pickers provide an empty or generic MIME type.
+    // Accept a .pdf filename here, then verify the actual PDF signature below.
+    if (hasPdfMimeType || hasPdfExtension) {
         cb(null, true);
     } else {
         cb(new Error('Only PDF files are allowed!'), false);
@@ -34,7 +39,16 @@ const uploadResume = (req, res) => {
             return res.status(400).json({ success: false, message: 'Please upload a PDF file.' });
         }
 
-        console.log(`Received file: ${req.file.originalname} (${req.file.size} bytes)`);
+        console.log(`Received file: ${req.file.originalname} (${req.file.size} bytes; MIME: ${req.file.mimetype || 'unknown'})`);
+
+        // Do not trust the filename or browser MIME type alone.
+        const pdfSignature = req.file.buffer.subarray(0, 5).toString('ascii');
+        if (pdfSignature !== '%PDF-') {
+            return res.status(400).json({
+                success: false,
+                message: 'The uploaded file is not a valid PDF. Please choose the original PDF file.',
+            });
+        }
 
         try {
             console.log('Extracting text from PDF...');
