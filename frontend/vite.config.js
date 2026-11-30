@@ -8,12 +8,12 @@ export default defineConfig({
     tailwindcss(),
   ],
   server: {
-    host: 'localhost',
+    host: '0.0.0.0',
     port: 5173,
     strictPort: true,
   },
   preview: {
-    host: 'localhost',
+    host: '0.0.0.0',
     port: 4173,
     strictPort: true,
   },
